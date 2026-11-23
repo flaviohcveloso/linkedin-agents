@@ -1,6 +1,6 @@
 # LinkedIn Agents
 
-Two AI agents that turn public signals into qualified LinkedIn leads, scored and drafted by Claude, with every message approved and sent by hand.
+Two AI agents that turn public signals into qualified companies to approach on LinkedIn, scored and drafted by Claude, with every message approved and sent by hand.
 
 - **Agent 01 — Lit Collective:** finds companies showing buying signals for design, branding, product design, web and creative support.
 - **Agent 02 — Flávio Veloso, Career:** finds remote roles and companies (including ones with no public vacancy) that fit a growth, BD, marketing and Web3 profile.
@@ -16,15 +16,15 @@ Claude scores every signal against the agent's own rubric, explains each score, 
 | Page | What it does |
 | --- | --- |
 | **Dashboard** | What needs you, both agents' funnels, who to contact next, monitoring status and recent activity. |
-| **All leads** | Everything both agents found: qualified, unqualified, rejected by the AI (with score and reason), dismissed, and pending. Filter, search and act in bulk. |
-| **Inbox** | New leads and drafted messages from both agents, plus **Capture** to paste a LinkedIn post, profile or job description. |
-| **Lit Collective · Career** | Each agent's own leads, scoring rubric, pipeline stages and message types. |
+| **Companies** | One row per company either agent found, with website, LinkedIn company page, location, best score, status and what was found there (funding news, or open roles). Qualified, unqualified, rejected by the AI (with score and reason), dismissed and pending are all listed. Filter, search and act in bulk. |
+| **Inbox** | Qualified companies without outreach yet and drafted messages from both agents, plus **Capture** to paste a LinkedIn post, profile or job description. |
+| **Lit Collective · Career** | Each agent's own companies, scoring rubric, pipeline stages and message types. |
 | **Pipelines · Analytics** | Stage-by-stage boards and per-agent metrics. |
-| **Settings** | Claude model and spend caps, monitoring interval, LinkedIn profile lookup, scoring weights, data sources and performance. |
+| **Settings** | Claude model and spend caps, monitoring interval, company lookup, scoring weights, data sources and performance. |
 
 <table>
   <tr>
-    <td><img src="docs/leads.jpg" alt="All leads"></td>
+    <td><img src="docs/leads.jpg" alt="Companies (screenshot from the earlier person-level version)"></td>
     <td><img src="docs/agent-lit.jpg" alt="Lit Collective agent"></td>
   </tr>
   <tr>
@@ -43,7 +43,7 @@ LinkedIn gives individual developers no API for reading other members' profiles 
 | Job openings and funding / launch news | Fetched on a schedule from public job-board APIs (Greenhouse, Lever, Ashby, Remotive) and RSS feeds (labelled *Retrieved data*) |
 | Company background | Optional Claude web search over public pages (labelled *Public information*; off by default) |
 | Anything Claude infers | Labelled *AI hypothesis*; drafts are told not to state hypotheses as fact |
-| Finding the right person and their LinkedIn URL | Claude names the person or role; a profile URL is kept only if it appears in Anthropic web search results under that person's name, in the source text, or you paste it. Otherwise the lead is flagged "LinkedIn URL missing" |
+| Company website and LinkedIn page | Found automatically for new qualified companies with Anthropic web search; a link is kept only if it appears in the search results for that company, in the source text, or you paste it. Otherwise it is flagged as missing. People at a company are searched the same way, only when you ask |
 | Sending | Approve → Copy → send on LinkedIn → mark as sent |
 | Replies | You log them (positive / neutral / negative) |
 | Your connections | Import `Connections.csv` from LinkedIn's own data export; known contacts are flagged |
