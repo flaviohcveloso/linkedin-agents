@@ -24,7 +24,22 @@ class Mock(BaseHTTPRequestHandler):
         p = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.headers["x-api-key"] == "test-key"
         CALLS.append(p)
-        tool = [t for t in p["tools"] if t.get("name") in ("record_analysis", "record_draft", "record_profiles")][0]
+        tool = [t for t in p["tools"] if t.get("name") in ("record_analysis", "record_draft", "record_profiles", "record_company")][0]
+        if tool["name"] == "record_company":
+            text = p["messages"][0]["content"]
+            if "Company: Acme Protocol" in text:
+                results = [{"type": "web_search_result", "url": "https://acmeprotocol.xyz/about", "title": "Acme Protocol — home"},
+                           {"type": "web_search_result", "url": "https://www.linkedin.com/company/acme-protocol/", "title": "Acme Protocol | LinkedIn"}]
+                inp = {"website": "https://acmeprotocol.xyz", "linkedin_url": "https://www.linkedin.com/company/acme-protocol", "location": "Lisbon, Portugal", "industry": "DeFi", "description": "Builds onchain trading tools."}
+            else:  # suggests links that the search did not return: must be dropped
+                results = [{"type": "web_search_result", "url": "https://news.example.com/x", "title": "Some news"}]
+                inp = {"website": "https://made-up-site.io", "linkedin_url": "https://www.linkedin.com/company/made-up", "location": "", "industry": "", "description": ""}
+            content = [{"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "x"}},
+                       {"type": "web_search_tool_result", "tool_use_id": "s1", "content": results},
+                       {"type": "tool_use", "id": "t1", "name": "record_company", "input": inp}]
+            out = json.dumps({"content": content, "stop_reason": "tool_use"}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+            return
         if tool["name"] == "record_profiles":
             text = p["messages"][0]["content"]
             assert any(t.get("type", "").startswith("web_search") for t in p["tools"]), "lookup must use web search"
@@ -78,7 +93,7 @@ from core import db, engine
 from core.agents import AGENTS
 
 app.seed_sources()
-db.set_setting("profile_lookup", "0")  # tested on its own below, so background runs stay deterministic
+db.set_setting("company_lookup", "0")  # tested on its own below, so background runs stay deterministic
 R = lambda m, p, b=None: app.route(m, p, {}, b or {})
 n = 0
 def ok(cond, label):
@@ -248,14 +263,42 @@ res = R("POST", f"/api/career/opportunities/{gopp}/find_profiles", {})
 names = {c["name"]: c for c in res["contacts"]}
 ok("Maria Silva" in names and "Invented Person" not in names and names["Maria Silva"]["basis"] == "public_web", "discovery finds the decision-maker and drops a person whose URL is not in the results")
 
-# automatic lookup after a run: once per lead, within the daily cap
-db.set_setting("profile_lookup", "1"); db.set_setting("profile_lookups_per_day", "1")
-ld0 = db.agent_db(lit)
-ld0.run("UPDATE contacts SET linkedin_url='', url_status='missing' WHERE name='Jane Doe'")
-ld0.run("DELETE FROM events WHERE type='profile_lookup'")
-errs = []; engine.auto_lookups(lit, errs); engine.auto_lookups(lit, errs)
-ok(ld0.val("SELECT COUNT(*) FROM events WHERE type='profile_lookup'") == 1 and not errs, "auto lookup runs for the best new lead and respects the daily cap")
-db.set_setting("profile_lookup", "0")
+# companies: one row per company, verified company links, automatic lookup within the cap
+cl = R("GET", "/api/companies")
+acme = [r for r in cl["rows"] if r["agent"] == "lit" and r["name"] == "Acme Protocol"]
+ok(len(acme) == 1 and acme[0]["opps"] >= 2 and acme[0]["kind"] == "company", "several signals about the same company become one company row")
+ok(all(k in acme[0] for k in ("website", "linkedin_url", "location", "score", "category", "why", "people", "agent", "roles")), "company rows carry website, LinkedIn page, location, best score, status, reason, people count, agent")
+ok(cl["counts"]["all"] == len([r for r in cl["rows"]]) or cl["total"] <= cl["size"], "company counts add up")
+db.set_setting("company_lookup", "1"); db.set_setting("company_lookups_per_day", "1")
+errs = []; engine.auto_company_lookups(lit, errs); engine.auto_company_lookups(lit, errs)
+looked = db.agent_db(lit).all("SELECT * FROM companies WHERE checked_at IS NOT NULL")
+ok(len(looked) == 1 and not errs, "automatic company lookup respects the daily cap")
+db.set_setting("company_lookup", "0")
+acid = acme[0]["company_id"]
+cd = R("POST", f"/api/lit/companies/{acid}/lookup", {})
+ok(cd["linkedin_url"] == "https://www.linkedin.com/company/acme-protocol" and cd["url_status"] == "web_search" and cd["website"] == "https://acmeprotocol.xyz" and cd["location"] == "Lisbon, Portugal",
+   "company lookup keeps the website and LinkedIn page that appear in the search results")
+gco = [r for r in R("GET", "/api/companies")["rows"] if r["agent"] == "lit" and r["name"] != "Acme Protocol" and r["company_id"]]
+if gco:
+    g2 = R("POST", f"/api/lit/companies/{gco[0]['company_id']}/lookup", {})
+    ok(g2["linkedin_url"] in ("", None) and not (g2["website"] or "").endswith("made-up-site.io") and g2["url_status"] == "missing", "links the search did not return are discarded, never guessed")
+ok(raises(lambda: R("PATCH", f"/api/lit/companies/{acid}", {"linkedin_url": "https://www.linkedin.com/in/someone"}), ValueError), "a personal profile is refused as a company page")
+pc = R("PATCH", f"/api/lit/companies/{acid}", {"website": "acme.example/", "location": "Porto"})
+ok(pc["website"] == "https://acme.example" and pc["location"] == "Porto", "company details can be edited by hand")
+R("POST", f"/api/lit/companies/{acid}/decision", {"decision": "dismissed"})
+ok(all(o["decision"] == "dismissed" for o in R("GET", f"/api/lit/companies/{acid}")["opportunities"]) and [r for r in R("GET", "/api/companies")["rows"] if r["company_id"] == acid and r["agent"] == "lit"][0]["category"] == "dismissed", "dismissing a company dismisses everything found there, and it stays listed")
+R("POST", "/api/companies/bulk", {"action": "pursue", "items": [{"agent": "lit", "company_id": acid}]})
+ok([r for r in R("GET", "/api/companies")["rows"] if r["company_id"] == acid and r["agent"] == "lit"][0]["category"] == "pipeline", "bulk pursue moves the company into the pipeline")
+car_rows = [r for r in R("GET", "/api/companies?agent=career".split("?")[0])["rows"] if r["agent"] == "career" and r["roles"]]
+ok(bool(car_rows) and isinstance(car_rows[0]["roles"], list), "career companies list their roles")
+
+mdb = db.agent_db(lit)
+for i in range(2):
+    sid_ = mdb.insert("signals", {"created_at": db.now(), "status": "analyzed", "dedupe": f"mig{i}", "title": "m"})
+    mdb.insert("opportunities", {"created_at": db.now(), "signal_id": sid_, "company": "Old Co Inc" if i else "old co", "score": 60, "stage": "Qualified", "industry": "AI", "company_stage": "Seed", "role": {}, "services": []})
+mdb.run("DELETE FROM meta WHERE key='companies_v1'"); app.migrate()
+mig = mdb.all("SELECT company_id FROM opportunities WHERE company IN ('Old Co Inc','old co')")
+ok(len({m["company_id"] for m in mig}) == 1 and mig[0]["company_id"], "existing leads are grouped into companies on upgrade (name variants merged)")
 
 # review decisions and categories
 R("POST", f"/api/lit/opportunities/{rej['opp_id']}/decision", {"decision": "pursue"})

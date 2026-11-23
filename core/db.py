@@ -25,7 +25,11 @@ CREATE TABLE IF NOT EXISTS opportunities(
   score INTEGER, classification TEXT, breakdown TEXT, detected TEXT, facts TEXT, services TEXT, role TEXT,
   next_step TEXT, stage TEXT, stage_changed_at TEXT, parked INTEGER DEFAULT 0, notes TEXT,
   meeting_at TEXT, conflict TEXT, conflict_ack INTEGER DEFAULT 0, researched INTEGER DEFAULT 0,
-  ai_verdict TEXT DEFAULT 'relevant', rejection_reason TEXT, decision TEXT DEFAULT 'new', decided_at TEXT);
+  ai_verdict TEXT DEFAULT 'relevant', rejection_reason TEXT, decision TEXT DEFAULT 'new', decided_at TEXT, company_id INTEGER);
+CREATE TABLE IF NOT EXISTS companies(
+  id INTEGER PRIMARY KEY, created_at TEXT, updated_at TEXT, name TEXT, norm TEXT UNIQUE, website TEXT,
+  linkedin_url TEXT, url_status TEXT DEFAULT 'missing', url_evidence TEXT, location TEXT, description TEXT,
+  industry TEXT, stage TEXT, checked_at TEXT);
 CREATE TABLE IF NOT EXISTS contacts(
   id INTEGER PRIMARY KEY, opportunity_id INTEGER, name TEXT, title TEXT, linkedin_url TEXT,
   basis TEXT, why TEXT, connected INTEGER DEFAULT 0,
@@ -45,14 +49,15 @@ CREATE INDEX IF NOT EXISTS idx_contacts_opp ON contacts(opportunity_id);
 CREATE INDEX IF NOT EXISTS idx_messages_opp ON messages(opportunity_id);
 CREATE INDEX IF NOT EXISTS idx_events_opp ON events(opportunity_id);
 CREATE INDEX IF NOT EXISTS idx_signals_status ON signals(status);
-CREATE INDEX IF NOT EXISTS idx_signals_opp ON signals(opportunity_id)
+CREATE INDEX IF NOT EXISTS idx_signals_opp ON signals(opportunity_id);
+CREATE INDEX IF NOT EXISTS idx_opps_company ON opportunities(company_id)
 """
 
 # Columns added after the first release. Existing databases get them through ALTER TABLE on start.
 ADDED_COLUMNS = {
     "signals": [("attempts", "INTEGER DEFAULT 0")],
     "opportunities": [("ai_verdict", "TEXT DEFAULT 'relevant'"), ("rejection_reason", "TEXT"),
-                      ("decision", "TEXT DEFAULT 'new'"), ("decided_at", "TEXT")],
+                      ("decision", "TEXT DEFAULT 'new'"), ("decided_at", "TEXT"), ("company_id", "INTEGER")],
     "contacts": [("location", "TEXT"), ("url_status", "TEXT DEFAULT 'missing'"), ("url_evidence", "TEXT"),
                  ("url_checked_at", "TEXT")],
 }
@@ -78,7 +83,7 @@ def _clean_url(raw):
 
 
 DATABASE_URL = _clean_url(os.environ.get("DATABASE_URL"))
-TABLES = "signals|opportunities|contacts|messages|events|sources|meta|settings|runs|network"
+TABLES = "signals|opportunities|companies|contacts|messages|events|sources|meta|settings|runs|network"
 _TABLE_RE = re.compile(r"\b(FROM|JOIN|INTO|UPDATE|TABLE IF NOT EXISTS|ALTER TABLE|ON)\s+(%s)\b" % TABLES)
 
 # Per-request diagnostics: how many round trips and how long they took (read by app.py).
@@ -131,7 +136,7 @@ class DB:
                     _PG.connect()
                 _PG.conn.execute(f"CREATE SCHEMA IF NOT EXISTS {name}")
                 for stmt in schema.split(";"):
-                    if stmt.strip():
+                    if stmt.strip() and "CREATE INDEX" not in stmt:
                         _PG.conn.execute(self._sql(stmt.replace("INTEGER PRIMARY KEY", "BIGSERIAL PRIMARY KEY")))
         else:
             self.lock = threading.RLock()
@@ -146,9 +151,12 @@ class DB:
                     self.conn.execute(s)
         if schema is AGENT_SCHEMA:
             self._add_columns()
-        if not self.pg:
-            for s in [s for s in schema.split(";") if "CREATE INDEX" in s]:
+        for s in [s for s in schema.split(";") if "CREATE INDEX" in s]:
+            if self.pg:
+                _PG.conn.execute(self._sql(s))
+            else:
                 self.conn.execute(s)
+        if not self.pg:
             self.conn.commit()
 
     def _add_columns(self):
@@ -266,9 +274,9 @@ DEFAULT_SETTINGS = {
     "analyze_per_run": "10",
     "daily_analysis_cap": "40",
     "web_research": "0",
-    "profile_lookup": "1",
-    "profile_lookup_min_score": "50",
-    "profile_lookups_per_day": "10",
+    "company_lookup": "1",
+    "company_lookup_min_score": "50",
+    "company_lookups_per_day": "15",
 }
 
 # Settings are read on almost every request (session check, model name); keep them in memory.

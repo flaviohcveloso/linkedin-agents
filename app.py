@@ -79,7 +79,7 @@ def login_failed(ip):
 
 LINKEDIN_ACCESS = [
     {"capability": "Read other people's profiles, posts or activity", "status": "unavailable", "detail": "No open API. Partner programs only; the Sales Navigator API (SNAP) is not accepting new partners.", "workflow": "You view the profile or post on LinkedIn and paste the text into Capture."},
-    {"capability": "Search people or companies", "status": "unavailable", "detail": "No open endpoint for people search.", "workflow": "Claude names the person or role; LinkedIn profile URLs are found with Anthropic's web search on the public web, and only links that appear in the search results are kept. You can also paste the link yourself."},
+    {"capability": "Search people or companies", "status": "unavailable", "detail": "No open endpoint for people search.", "workflow": "The agents work at company level: each company's website and LinkedIn company page are found with Anthropic's web search, and only links that appear in the search results are kept. People at a company are searched only when you ask. You can also paste links yourself."},
     {"capability": "Send connection requests or messages", "status": "unavailable", "detail": "Messages and Invitations APIs are restricted to approved partners and bar automated sending. Bots and browser automation breach the User Agreement.", "workflow": "Approve here, then Copy and send it yourself on LinkedIn; mark it as sent."},
     {"capability": "Read your inbox / replies", "status": "unavailable", "detail": "Not exposed to individual developers.", "workflow": "Log the reply on the message card (positive / neutral / negative)."},
     {"capability": "Profile visitors, private engagement data", "status": "unavailable", "detail": "Not available through any API.", "workflow": "Not collected."},
@@ -146,6 +146,14 @@ def migrate():
             d.run("UPDATE opportunities SET decision='new' WHERE decision IS NULL")
             d.run("UPDATE signals SET status='dismissed' WHERE status='irrelevant' AND (error='Dismissed by Flávio' OR error LIKE 'Job-board source switched off%')")
             d.run("INSERT INTO meta(key,value) VALUES('leads_v1','1')")
+        if not d.val("SELECT value FROM meta WHERE key='companies_v1'"):
+            # Company release: group what each agent found into one record per company.
+            for o in d.all("SELECT id, company, signal_id, industry, company_stage FROM opportunities WHERE company_id IS NULL ORDER BY id"):
+                cid = engine.upsert_company(a, o["company"], {"industry": o["industry"] if o["industry"] != "Other" else "",
+                                                              "stage": o["company_stage"] if o["company_stage"] != "Unknown" else ""},
+                                            fallback="s%s" % o["signal_id"])
+                d.update("opportunities", o["id"], {"company_id": cid})
+            d.run("INSERT INTO meta(key,value) VALUES('companies_v1','1')")
 
 
 def status():
@@ -179,7 +187,7 @@ def diagnostics():
 
 
 def bulk_lookup(items):
-    """Background LinkedIn profile lookups for many leads, one after another."""
+    """Background lookups, one after another: companies (website + LinkedIn page) or people at a lead."""
     job = STATE["job"]
     if job["running"]:
         raise HttpError(409, "A lookup batch is already running.")
@@ -189,10 +197,14 @@ def bulk_lookup(items):
         try:
             for it in items:
                 try:
-                    r = engine.find_profiles(AGENTS[it["agent"]], int(it["opp_id"]))
-                    job["found"] += r["found"]
+                    if it.get("company_id"):
+                        r = engine.find_company(AGENTS[it["agent"]], int(it["company_id"]))
+                        job["found"] += 1 if r["linkedin"] else 0
+                    else:
+                        r = engine.find_profiles(AGENTS[it["agent"]], int(it["opp_id"]))
+                        job["found"] += r["found"]
                 except Exception as e:
-                    job["errors"].append(f"{it['agent']} lead {it['opp_id']}: {e}"[:300])
+                    job["errors"].append(f"{it['agent']} {it.get('company_id') or it.get('opp_id')}: {e}"[:300])
                     if isinstance(e, claude.ClaudeError) and "Web search" in str(e):
                         break
                 job["done"] += 1
@@ -304,6 +316,31 @@ def route(method, path, q, body):
         keys = list(AGENTS) if ag == "all" else [ag] if ag in AGENTS else []
         g = lambda k, dflt="": q.get(k, [dflt])[0]
         return engine.query_leads(keys, g("category", "all"), g("q"), g("linkedin"), g("sort", "newest"), g("page", "1"), g("size", "50"))
+    if seg == ["companies"] and method == "GET":
+        ag = q.get("agent", ["all"])[0]
+        keys = list(AGENTS) if ag == "all" else [ag] if ag in AGENTS else []
+        g = lambda k, dflt="": q.get(k, [dflt])[0]
+        return engine.query_companies(keys, g("category", "all"), g("q"), g("linkedin"), g("sort", "newest"), g("page", "1"), g("size", "50"))
+    if seg == ["companies", "bulk"] and method == "POST":
+        items = [i for i in (body.get("items") or []) if i.get("agent") in AGENTS][:500]
+        act = body.get("action")
+        if act == "lookup":
+            todo = [{"agent": i["agent"], "company_id": i["company_id"]} for i in items if i.get("company_id")]
+            bulk_lookup(todo)
+            return {"started": True, "count": len(todo)}
+        n = 0
+        for i in items:
+            a, d = AGENTS[i["agent"]], db.agent_db(AGENTS[i["agent"]])
+            if act not in ("pursue", "dismissed", "new"):
+                break
+            if i.get("company_id"):
+                engine.decide_company(a, int(i["company_id"]), act); n += 1
+            elif i.get("opp_id"):
+                engine.decide(a, int(i["opp_id"]), act); n += 1
+            elif i.get("signal_id") and act in ("dismissed", "new"):
+                d.run("UPDATE signals SET status=?, error=? WHERE id=? AND opportunity_id IS NULL",
+                      ("dismissed", "Dismissed by Flávio", int(i["signal_id"])) if act == "dismissed" else ("new", None, int(i["signal_id"]))); n += 1
+        return {"updated": n}
     if seg == ["leads", "bulk"] and method == "POST":
         items = [i for i in (body.get("items") or []) if i.get("agent") in AGENTS][:500]
         act = body.get("action")
@@ -346,6 +383,25 @@ def route(method, path, q, body):
 
     if rest == ["board"]:
         return engine.board(agent)
+
+    if rest[:1] == ["companies"] and ident:
+        if method == "GET":
+            return engine.company_detail(agent, ident)
+        if method == "PATCH":
+            engine.update_company(agent, ident, body)
+            return engine.company_detail(agent, ident)
+        if method == "POST" and rest[2:] == ["decision"]:
+            engine.decide_company(agent, ident, body.get("decision"))
+            return engine.company_detail(agent, ident)
+        if method == "POST" and rest[2:] == ["lookup"]:
+            r = engine.find_company(agent, ident)
+            return dict(engine.company_detail(agent, ident), lookup=r)
+        if method == "POST" and rest[2:] == ["find_people"]:
+            best = (engine.company_detail(agent, ident)["opportunities"] or [None])[0]
+            if not best:
+                raise HttpError(400, "Nothing found at this company yet.")
+            r = engine.find_profiles(agent, best["id"])
+            return dict(engine.company_detail(agent, ident), lookup=r)
 
     if rest == ["run"] and method == "POST":
         start_run(agent, "manual", body.get("source"))

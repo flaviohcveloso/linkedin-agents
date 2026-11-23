@@ -5,7 +5,7 @@
 const AG = ["lit", "career"];
 const S = {
   cfg: null, status: null, page: "dashboard", agent: "lit", agentTab: "leads", cache: {}, inflight: {}, tok: 0,
-  drawer: null, opp: null, sig: null, editContact: null, sel: new Map(), inboxTab: "review", inboxAgent: "all", irr: false,
+  drawer: null, opp: null, sig: null, co: null, editCo: false, editContact: null, sel: new Map(), inboxTab: "review", inboxAgent: "all", irr: false,
   lf: { agent: "all", category: "all", q: "", linkedin: "", sort: "newest", page: 1, size: 50 },
   af: { category: "all", q: "", linkedin: "", sort: "newest", page: 1, size: 50 },
 };
@@ -35,14 +35,15 @@ function fetchUrl(u, force) {
   return (S.inflight[u] = p);
 }
 const qs = (o) => Object.entries(o).filter(([, v]) => v !== "" && v != null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+const companiesUrl = (f, agent) => "/companies?" + qs({ agent: agent || f.agent, category: f.category, q: f.q, linkedin: f.linkedin, sort: f.sort, page: f.page, size: f.size });
 const leadsUrl = (f, agent) => "/leads?" + qs({ agent: agent || f.agent, category: f.category, q: f.q, linkedin: f.linkedin, sort: f.sort, page: f.page, size: f.size });
 function invalidate() { S.cache = {}; }
 
 const PAGES = {
   dashboard: { urls: () => ["/overview"], html: (o) => vDash(o) },
-  leads: { urls: () => [leadsUrl(S.lf)], html: (d) => vLeadsPage(d) },
-  agent: { urls: () => (S.agentTab === "capture" ? [`/${S.agent}/signals`] : [leadsUrl(S.af, S.agent)]), html: (d) => vAgent(d) },
-  inbox: { urls: () => ["/messages?agent=all"].concat(S.inboxTab === "new" ? [leadsUrl({ category: "qualified", sort: "score", page: 1, size: 30 }, "all")] : []), html: (m, n) => vInbox(m, n) },
+  companies: { urls: () => [companiesUrl(S.lf)], html: (d) => vCompaniesPage(d) },
+  agent: { urls: () => (S.agentTab === "capture" ? [`/${S.agent}/signals`] : [companiesUrl(S.af, S.agent)]), html: (d) => vAgent(d) },
+  inbox: { urls: () => ["/messages?agent=all"].concat(S.inboxTab === "new" ? [companiesUrl({ category: "qualified", sort: "score", page: 1, size: 30 }, "all")] : []), html: (m, n) => vInbox(m, n) },
   pipelines: { urls: () => [`/${S.agent}/board`], html: (b) => vPipes(b) },
   analytics: { urls: () => [`/${S.agent}/analytics`, "/overview"], html: (a, o) => vAnalytics(a, o) },
   settings: { urls: () => ["/lit/sources", "/career/sources", "/diagnostics"], html: (l, c, d) => vSettings(l, c, d) },
@@ -68,6 +69,7 @@ function paint(pg, data) {
 async function refreshDrawer() {
   if (!S.drawer) return;
   if (S.drawer.kind === "signal") S.sig = await api("GET", `/${S.drawer.agent}/signals/${S.drawer.id}`);
+  else if (S.drawer.kind === "company") S.co = await api("GET", `/${S.drawer.agent}/companies/${S.drawer.id}`);
   else S.opp = await api("GET", `/${S.drawer.agent}/opportunities/${S.drawer.id}`);
   renderDrawer();
 }
@@ -108,6 +110,14 @@ function liCell(r) {
   const can = r.opp_id && S.status.claude;
   return `<span class="chip ${r.url_status === "no_person" ? "b-warn" : "b-bad"}" title="${esc(r.url_evidence || "No verified LinkedIn profile URL")}">${label}</span>${can ? `<br><button class="btn xs" data-a="lookup" data-agent="${r.agent}" data-opp="${r.opp_id}" ${r.contact_id ? `data-contact="${r.contact_id}"` : ""}>${r.contact_id ? "Find profile" : "Find person"}</button>` : ""}`;
 }
+function coLinks(r) {
+  const st = URLSTAT[r.url_status] || ["", ""];
+  const web = safeUrl(r.website) ? `<a class="li web" href="${esc(r.website)}" target="_blank" rel="noopener">${esc(r.website.replace(/^https?:\/\//, ""))}</a>` : "";
+  const li = r.linkedin_url ? `<a class="li" href="${esc(r.linkedin_url)}" target="_blank" rel="noopener" title="${esc(r.url_evidence || "")}">LinkedIn page</a> <span class="chip ${st[1]}">${st[0]}</span>`
+    : `<span class="chip b-bad" title="${esc(r.url_evidence || "No verified LinkedIn company page")}">LinkedIn missing</span>`;
+  const can = r.company_id && S.status.claude && (!r.linkedin_url || !r.website);
+  return `${web ? web + "<br>" : ""}${li}${can ? `<br><button class="btn xs" data-a="colookup" data-agent="${r.agent}" data-co="${r.company_id}">${r.checked_at ? "Search again" : "Find"}</button>` : ""}`;
+}
 function pill(a, stage) {
   const st = a.stages, i = st.indexOf(stage), at = (k) => st.indexOf(a.auto[k]);
   const cls = stage === a.won_stage ? "p-win" : a.closed_stages.includes(stage) ? "p-lost" : a.intake_stages.includes(stage) ? "p-new" : i >= at("replied") ? "p-good" : i >= Math.min(at("sent"), at("sent_connection")) ? "p-out" : "p-work";
@@ -122,13 +132,13 @@ function renderNav() {
   const item = (page, label, extra = "", on = S.page === page) => `<button class="${on ? "on" : ""}" data-a="page" data-v="${page}" ${extra}>${label}</button>`;
   const job = st.job || {};
   $("#nav").innerHTML = `<div class="brand"><i></i><span>LinkedIn Agents</span></div>
-    ${item("dashboard", '<span class="dot"></span>Dashboard')}${item("leads", '<span class="dot"></span>All leads')}
+    ${item("dashboard", '<span class="dot"></span>Dashboard')}${item("companies", '<span class="dot"></span>Companies')}
     ${item("inbox", `<span class="dot"></span>Inbox${st.inbox ? `<span class="n">${st.inbox}</span>` : ""}`)}
     <div class="sep">Agents</div>
     ${AG.map((k) => item("agent", `<span class="dot ${k}"></span>${AGN[k]}`, `data-agent="${k}"`, S.page === "agent" && S.agent === k)).join("")}
     <div class="sep">Workspace</div>
     ${item("pipelines", '<span class="dot"></span>Pipelines')}${item("analytics", '<span class="dot"></span>Analytics')}${item("settings", '<span class="dot"></span>Settings')}
-    <div class="foot"><span class="live ${st.running.length || job.running ? "run" : st.claude ? "on" : ""}"></span><b>${st.running.length ? "Monitoring now" : job.running ? `Finding profiles ${job.done}/${job.total}` : st.claude ? "Claude connected" : "Claude not configured"}</b><br>
+    <div class="foot"><span class="live ${st.running.length || job.running ? "run" : st.claude ? "on" : ""}"></span><b>${st.running.length ? "Monitoring now" : job.running ? `Looking up ${job.done}/${job.total}` : st.claude ? "Claude connected" : "Claude not configured"}</b><br>
       ${st.next_run && !st.running.length ? "Next run " + when(st.next_run) + "<br>" : ""}LinkedIn sending is manual
       ${st.login ? '<br><a href="#" data-a="logout">Sign out</a>' : ""}</div>`;
 }
@@ -146,27 +156,27 @@ function vDash(o) {
   const follow = AG.reduce((t, a) => t + o[a].actions.filter((x) => x.kind === "follow_up").length, 0);
   const todo = (num, label, act, v, ag) => `<div class="todo ${num ? "" : "zero"}" data-a="${act}" data-v="${v}" ${ag ? `data-agent="${ag}"` : ""}><b>${num}</b><span>${label}</span></div>`;
   const tile = (k) => { const a = C(k), m = o[k].metrics, max = Math.max(1, o[k].funnel[0][1]); return `<section class="card c4 ${k}"><div class="tile-top"><h2><span class="dot ${k}"></span>${esc(a.name)}</h2><button class="btn sm" data-a="page" data-v="agent" data-agent="${k}">Open</button></div>
-      <div class="kpis"><div><div class="big">${m.discovered}</div><span>leads found</span></div><div class="hot"><div class="big">${m.qualified}</div><span>qualified 50+</span></div><div><div class="big">${m.with_linkedin}</div><span>with LinkedIn URL</span></div></div>
+      <div class="kpis"><div><div class="big">${m.companies}</div><span>companies found</span></div><div class="hot"><div class="big">${m.companies_qualified}</div><span>qualified 50+</span></div><div><div class="big">${m.companies_li}</div><span>with LinkedIn page</span></div></div>
       <div class="funnel">${o[k].funnel.map(([l, v]) => `<span class="mute">${esc(l)}</span><div class="track"><i style="width:${(100 * v) / max}%"></i></div><b>${v}</b>`).join("")}</div></section>`; };
   const actions = AG.flatMap((k) => o[k].actions.map((x) => ({ ...x, agent: k }))).sort((x, y) => y.score - x.score).slice(0, 8);
   const feed = AG.flatMap((k) => o[k].activity.map((e) => ({ ...e, agent: k }))).sort((x, y) => (x.at < y.at ? 1 : -1)).slice(0, 10);
-  const evt = (e) => ({ stage: "moved to " + (e.data.to || ""), drafted: "message drafted", approved: "message approved", sent: "message sent", reply: "reply logged: " + (e.data.reply || ""), decision: "marked " + ({ pursue: "to pursue", dismissed: "dismissed", new: "for review" }[e.data.to] || ""), profile_lookup: `LinkedIn lookup, ${e.data.found || 0} found` }[e.type] || e.type);
+  const evt = (e) => ({ stage: "moved to " + (e.data.to || ""), drafted: "message drafted", approved: "message approved", sent: "message sent", reply: "reply logged: " + (e.data.reply || ""), decision: "marked " + ({ pursue: "to pursue", dismissed: "dismissed", new: "for review" }[e.data.to] || ""), profile_lookup: `people search, ${e.data.found || 0} found`, company_lookup: `company lookup${e.data.linkedin ? ", LinkedIn page found" : ""}` }[e.type] || e.type);
   const top3 = o.career.top_roles || [];
   const last = st.last_runs[0];
-  return `<div class="head"><div><h1>Dashboard</h1><small>Everything both agents found, what needs you, and how the pipeline is moving.</small></div><button class="btn pri" data-a="page" data-v="leads">See all ${M("discovered")} leads</button></div>${noKey()}
+  return `<div class="head"><div><h1>Dashboard</h1><small>Everything both agents found, what needs you, and how the pipeline is moving.</small></div><button class="btn pri" data-a="page" data-v="companies">See all ${M("companies")} companies</button></div>${noKey()}
   <div class="bento">
     <section class="card c4"><div class="tile-top"><h2>Needs you</h2></div>
-      ${todo(M("qualified"), "qualified leads (50+)", "leadcat", "qualified")}
+      ${todo(o.lit.metrics.companies_qualified + o.career.metrics.companies_qualified, "qualified companies (50+)", "leadcat", "qualified")}
       ${todo(M("to_review"), "drafts to review", "inboxtab", "review")}${todo(M("to_send"), "approved, ready to send", "inboxtab", "send")}${todo(follow, "follow-ups due", "inboxtab", "waiting")}
       ${todo(M("pending_analysis"), "signals waiting for analysis", "leadcat", "pending")}</section>
     ${tile("lit")}${tile("career")}
     ${top3.length ? `<section class="card c12 career"><div class="tile-top"><h2><span class="dot career"></span>Top roles for Flávio right now</h2><button class="btn sm" data-a="page" data-v="agent" data-agent="career">All roles</button></div>
       <div class="grid3">${top3.map((x) => { const r = x.role || {}; return `<div class="row" style="margin:0" data-a="open" data-agent="career" data-id="${x.id}">${scoreDot(x.score)}<div class="body"><div class="co">${esc(r.title || x.headline)}</div><div class="mute">${esc(x.company)}, ${esc(r.category || "")}</div>
         <div style="margin:4px 0">${esc(r.why_fit || "")}</div>${(r.highlights || []).map((h) => `<div class="mute">Highlight: ${esc(h)}</div>`).join("")}</div></div>`; }).join("")}</div></section>` : ""}
-    <section class="card c8"><div class="tile-top"><h2>Who to contact next</h2></div>
-      ${actions.length ? actions.map((x) => `<div class="row ${x.agent}" data-a="open" data-agent="${x.agent}" data-id="${x.opp}">${scoreDot(x.score)}<div class="body">
-        <div class="sp"><div><span class="co">${esc(x.company)}</span> <span class="mute">${esc(x.who || "")}</span> ${safeUrl(x.linkedin_url) ? `<a href="${esc(x.linkedin_url)}" target="_blank" rel="noopener" class="li">LinkedIn</a>` : ""}</div><span class="chip acc">${esc(x.label)}</span></div><div class="mute">${esc(short(x.detail, 190))}</div></div></div>`).join("")
-      : `<div class="empty">No qualified leads waiting. Open <a href="#" data-a="page" data-v="leads">All leads</a> to see everything the agents found, including unqualified and rejected ones.</div>`}</section>
+    <section class="card c8"><div class="tile-top"><h2>Companies to look at next</h2></div>
+      ${actions.length ? actions.map((x) => `<div class="row ${x.agent}" data-a="${x.company_id ? "openco" : "open"}" data-agent="${x.agent}" data-id="${x.company_id || x.opp}">${scoreDot(x.score)}<div class="body">
+        <div class="sp"><div><span class="co">${esc(x.company)}</span> <span class="mute">${esc(x.who || "")}</span> ${safeUrl(x.website) ? `<a href="${esc(x.website)}" target="_blank" rel="noopener" class="li web">website</a>` : ""} ${safeUrl(x.linkedin_url) ? `<a href="${esc(x.linkedin_url)}" target="_blank" rel="noopener" class="li">LinkedIn</a>` : ""}</div><span class="chip acc">${esc(x.label)}</span></div><div class="mute">${esc(short(x.detail, 190))}</div></div></div>`).join("")
+      : `<div class="empty">No qualified companies waiting. Open <a href="#" data-a="page" data-v="companies">Companies</a> to see everything the agents found, including unqualified and rejected ones.</div>`}</section>
     <section class="card c4"><div class="tile-top"><h2>Monitoring</h2><button class="btn sm" data-a="runall" ${st.running.length ? "disabled" : ""}>${st.running.length ? "Running…" : "Run now"}</button></div>
       <p><span class="live ${st.running.length ? "run" : st.settings.scheduler_enabled === "1" ? "on" : ""}"></span>${st.running.length ? "Fetching and analyzing" : st.settings.scheduler_enabled === "1" ? `Every ${esc(st.settings.interval_hours)} hours` : "Schedule is off"}</p>
       <dl class="meta" style="grid-template-columns:96px 1fr"><dt>Last run</dt><dd>${last ? `${when(last.started_at)}, ${last.new_signals} new, ${last.analyzed} analyzed` : "none yet"}</dd><dt>Next run</dt><dd>${st.next_run ? when(st.next_run) : "—"}</dd>
@@ -174,56 +184,57 @@ function vDash(o) {
       ${last && last.errors ? `<div class="banner bad" style="margin:10px 0 0;font-size:12px">${esc(short(last.errors, 260))}</div>` : ""}</section>
     <section class="card c6"><div class="tile-top"><h2>Recent activity</h2></div>${feed.length ? feed.map((e) => `<div class="feed" data-a="open" data-agent="${e.agent}" data-id="${e.opportunity_id}"><span class="dot ${e.agent}"></span><span><b>${esc(e.company)}</b> ${esc(evt(e))}</span><time>${when(e.at)}</time></div>`).join("") : '<div class="empty">Nothing has happened yet.</div>'}</section>
     <section class="card c6" style="padding:0;overflow:hidden"><table><tr><th>Metric</th>${AG.map((k) => `<th class="num"><span class="dot ${k}"></span> ${AGN[k]}</th>`).join("")}</tr>
-      ${[["discovered", "Leads found (all)"], ["rejected", "Rejected by AI"], ["qualified", "Qualified 50+"], ["people", "People identified"], ["with_linkedin", "With a LinkedIn URL"], ["drafted", "Messages drafted"], ["sent", "Messages sent"], ["replies", "Replies"], ["meetings", "Meetings / interviews"], ["won", "Clients won / offers"]]
+      ${[["companies", "Companies found"], ["companies_qualified", "Qualified 50+"], ["companies_web", "With website"], ["companies_li", "With LinkedIn page"], ["rejected", "Signals rejected by AI"], ["people", "People known"], ["drafted", "Messages drafted"], ["sent", "Messages sent"], ["replies", "Replies"], ["meetings", "Meetings / interviews"], ["won", "Clients won / offers"]]
         .map(([k, l]) => `<tr><td>${l}</td>${AG.map((a) => `<td class="num">${o[a].metrics[k]}</td>`).join("")}</tr>`).join("")}</table></section>
   </div>`;
 }
 
-/* ------------------------------------------------------------ leads table (all leads / one agent) */
-function vLeadsTable(d, f, fixed) {
+/* ------------------------------------------------------------ companies table (all / one agent) */
+function vCompaniesTable(d, f, fixed) {
   const cats = [["all", "All"], ["review", "Needs review"], ["qualified", "Qualified"], ["unqualified", "Unqualified"], ["pipeline", "In pipeline"], ["rejected", "Rejected by AI"], ["dismissed", "Dismissed"], ["pending", "Pending analysis"]];
   const sel = S.sel, on = d.rows.filter((r) => sel.has(r.key)).length, from = d.total ? (d.page - 1) * d.size + 1 : 0, to = Math.min(d.total, d.page * d.size);
   return `<div class="filters">${fixed ? "" : agentSeg(f.agent, "lfagent", true)}
-      <input id="lq" type="search" placeholder="Search name, company, role, reason" value="${esc(f.q)}" data-f="q" aria-label="Search leads">
-      <select data-f="linkedin" aria-label="LinkedIn URL"><option value="">Any LinkedIn status</option><option value="has" ${f.linkedin === "has" ? "selected" : ""}>Has LinkedIn URL</option><option value="missing" ${f.linkedin === "missing" ? "selected" : ""}>LinkedIn URL missing</option></select>
-      <select data-f="sort" aria-label="Sort"><option value="newest">Newest first</option><option value="score" ${f.sort === "score" ? "selected" : ""}>Highest score</option></select></div>
+      <input id="lq" type="search" placeholder="Search company, industry, role, reason" value="${esc(f.q)}" data-f="q" aria-label="Search companies">
+      <select data-f="linkedin" aria-label="LinkedIn page"><option value="">Any LinkedIn status</option><option value="has" ${f.linkedin === "has" ? "selected" : ""}>Has LinkedIn page</option><option value="missing" ${f.linkedin === "missing" ? "selected" : ""}>LinkedIn page missing</option></select>
+      <select data-f="sort" aria-label="Sort"><option value="newest">Most recent</option><option value="score" ${f.sort === "score" ? "selected" : ""}>Highest score</option></select></div>
     <div class="cats">${cats.map(([k, l]) => `<button class="cat ${f.category === k ? "on" : ""}" data-a="cat" data-v="${k}">${l}<span>${d.counts[k] || 0}</span></button>`).join("")}</div>
-    ${on ? `<div class="bulk"><b>${on} selected</b><button class="btn sm" data-a="bulk" data-v="pursue">Pursue</button><button class="btn sm" data-a="bulk" data-v="dismissed">Dismiss</button><button class="btn sm" data-a="bulk" data-v="new">Back to review</button>${S.status.claude ? '<button class="btn sm" data-a="bulk" data-v="find_profiles">Find LinkedIn profiles</button>' : ""}<button class="btn sm" data-a="clearsel">Clear</button></div>` : ""}
-    <div class="tablewrap"><table class="leads"><thead><tr><th class="ck"><input type="checkbox" data-a="selall" aria-label="Select page" ${on && on === d.rows.length ? "checked" : ""}></th><th>Person</th><th>Company</th><th>LinkedIn</th><th>Location</th><th>Score</th><th>Status</th><th>Why the AI flagged it</th><th>${fixed ? "Found" : "Agent, found"}</th><th></th></tr></thead><tbody>
-    ${d.rows.map((r) => `<tr class="click ${r.category === "dismissed" ? "dim" : ""}" data-a="openrow" data-key="${esc(r.key)}" data-agent="${r.agent}" data-opp="${r.opp_id || ""}" data-sig="${r.signal_id || ""}">
+    ${on ? `<div class="bulk"><b>${on} selected</b><button class="btn sm" data-a="bulk" data-v="pursue">Pursue</button><button class="btn sm" data-a="bulk" data-v="dismissed">Dismiss</button><button class="btn sm" data-a="bulk" data-v="new">Back to review</button>${S.status.claude ? '<button class="btn sm" data-a="bulk" data-v="lookup">Find website and LinkedIn</button>' : ""}<button class="btn sm" data-a="clearsel">Clear</button></div>` : ""}
+    <div class="tablewrap"><table class="leads"><thead><tr><th class="ck"><input type="checkbox" data-a="selall" aria-label="Select page" ${on && on === d.rows.length ? "checked" : ""}></th><th>Company</th><th>Website and LinkedIn</th><th>Location</th><th>Score</th><th>Status</th><th>What the agent found</th><th>People</th><th>${fixed ? "Last seen" : "Agent, last seen"}</th><th></th></tr></thead><tbody>
+    ${d.rows.map((r) => `<tr class="click ${r.category === "dismissed" ? "dim" : ""}" data-a="openrow" data-key="${esc(r.key)}" data-agent="${r.agent}" data-co="${r.company_id || ""}" data-opp="${r.opp_id || ""}" data-sig="${r.signal_id || ""}">
       <td class="ck"><input type="checkbox" data-a="sel" data-key="${esc(r.key)}" aria-label="Select" ${sel.has(r.key) ? "checked" : ""}></td>
-      <td data-l="Person">${r.name ? `<b>${esc(r.name)}</b>${r.connected ? ' <span class="chip b-ok">connected</span>' : ""}` : '<span class="mute">No person identified</span>'}<br><small>${esc(r.position || "")}</small></td>
-      <td data-l="Company"><b>${esc(r.company || "—")}</b><br><small>${esc(short(r.headline, 70))}</small>${r.conflict ? '<br><span class="chip b-bad">identity conflict</span>' : ""}</td>
-      <td data-l="LinkedIn">${liCell(r)}</td>
+      <td data-l="Company"><b>${esc(r.name || "Company not identified yet")}</b>${r.conflict ? ' <span class="chip b-bad">identity conflict</span>' : ""}<br><small>${esc([r.industry, r.stage].filter((x) => x && x !== "Other" && x !== "Unknown").join(", ") || (r.kind === "signal" ? r.source_name : ""))}</small></td>
+      <td data-l="Website, LinkedIn">${r.kind === "company" ? coLinks(r) : '<span class="mute small">after analysis</span>'}</td>
       <td data-l="Location"><small>${esc(r.location || "—")}</small></td>
       <td data-l="Score">${scoreDot(r.score)}</td>
-      <td data-l="Status">${catChip(r)}${r.category === "pipeline" && r.stage ? `<br><small>${esc(r.stage)}</small>` : r.score != null ? `<br><small>${esc(r.classification)}</small>` : ""}</td>
-      <td data-l="Why" class="why" title="${esc((r.why_person ? r.why_person + "\n\n" : "") + (r.why_lead || ""))}"><small>${esc(short(r.ai_verdict === "not_relevant" || r.kind === "signal" ? r.why_lead : r.why_person || r.why_lead, 150))}</small></td>
-      <td data-l="${fixed ? "Found" : "Agent"}" class="ag">${fixed ? "" : `<span class="dot ${r.agent}"></span> <small>${AGN[r.agent]}</small><br>`}<small class="mute">${day(r.discovered_at)}</small></td>
-      <td class="acts">${rowActions(r)}</td></tr>`).join("") || `<tr><td colspan="10"><div class="empty">${d.counts.all ? "Nothing matches these filters." : "No leads yet. Capture a signal on an agent page or run monitoring."}</div></td></tr>`}
+      <td data-l="Status">${catChip(r)}${r.category === "pipeline" && r.pipeline_stage ? `<br><small>${esc(r.pipeline_stage)}</small>` : r.score != null ? `<br><small>${esc(r.classification)}</small>` : ""}</td>
+      <td data-l="Found" class="why" title="${esc((r.headline ? r.headline + "\n\n" : "") + (r.why || ""))}"><small><b>${esc(short(r.roles && r.roles.length > 1 ? `${r.roles.length} roles: ${r.roles.join(", ")}` : r.headline, 90))}</b>${r.opps > 1 && !(r.roles && r.roles.length > 1) ? ` <span class="chip">${r.opps} signals</span>` : ""}<br>${esc(short(r.why, 130))}</small></td>
+      <td data-l="People"><small>${r.kind === "company" ? (r.people ? `${r.people}${r.people_li ? `, ${r.people_li} with LinkedIn` : ""}` : "—") : ""}</small></td>
+      <td data-l="${fixed ? "Last seen" : "Agent"}" class="ag">${fixed ? "" : `<span class="dot ${r.agent}"></span> <small>${AGN[r.agent]}</small><br>`}<small class="mute">${day(r.last_at)}</small></td>
+      <td class="acts">${rowActions(r)}</td></tr>`).join("") || `<tr><td colspan="10"><div class="empty">${d.counts.all ? "Nothing matches these filters." : "No companies yet. Capture a signal on an agent page or run monitoring."}</div></td></tr>`}
     </tbody></table></div>
     <div class="pager"><span class="mute">${from}–${to} of ${d.total}</span><button class="btn sm" data-a="pg" data-v="-1" ${d.page <= 1 ? "disabled" : ""}>Previous</button><button class="btn sm" data-a="pg" data-v="1" ${d.page >= d.pages ? "disabled" : ""}>Next</button>
       <select data-f="size" aria-label="Rows per page">${[50, 100, 200].map((n) => `<option ${+f.size === n ? "selected" : ""}>${n}</option>`).join("")}</select></div>`;
 }
 function rowActions(r) {
-  const b = (act, label) => `<button class="btn xs" data-a="decide" data-v="${act}" data-agent="${r.agent}" data-opp="${r.opp_id}">${label}</button>`;
+  const b = (act, label) => `<button class="btn xs" data-a="codecide" data-v="${act}" data-agent="${r.agent}" data-co="${r.company_id}">${label}</button>`;
   if (r.kind === "signal") {
     if (r.category === "dismissed" || r.category === "rejected") return `<button class="btn xs" data-a="sigact" data-v="restore" data-agent="${r.agent}" data-sig="${r.signal_id}">${r.category === "rejected" ? "Re-queue" : "Restore"}</button>`;
     return `${S.status.claude ? `<button class="btn xs" data-a="sigact" data-v="analyze" data-agent="${r.agent}" data-sig="${r.signal_id}">Analyze</button>` : ""}<button class="btn xs" data-a="sigact" data-v="dismiss" data-agent="${r.agent}" data-sig="${r.signal_id}">Dismiss</button>`;
   }
+  if (!r.company_id) return "";
   if (r.category === "dismissed") return b("new", "Restore");
   if (r.category === "pipeline") return "";
   return b("pursue", "Pursue") + b("dismissed", "Dismiss");
 }
-const vLeadsPage = (d) => `<div class="head"><div><h1>All leads</h1><small>Every lead both agents found, whatever its score or status. Nothing is hidden; dismissed and rejected leads stay in the history.</small></div></div>${noKey()}${vLeadsTable(d, S.lf, false)}`;
+const vCompaniesPage = (d) => `<div class="head"><div><h1>Companies</h1><small>Every company both agents found, whatever its score or status, with what was found there. Nothing is hidden; dismissed and rejected companies stay in the history.</small></div></div>${noKey()}${vCompaniesTable(d, S.lf, false)}`;
 
 /* ------------------------------------------------------------ agent page */
 function vAgent(d) {
   const a = C(S.agent);
   return `<div class="head"><div><h1>${esc(a.name)}</h1><small>${esc(a.tagline)}</small></div>
-      <div class="btns"><div class="seg"><button class="${S.agentTab === "leads" ? "on" : ""}" data-a="atab" data-v="leads">Leads</button><button class="${S.agentTab === "capture" ? "on" : ""}" data-a="atab" data-v="capture">Capture a signal</button></div>
+      <div class="btns"><div class="seg"><button class="${S.agentTab === "leads" ? "on" : ""}" data-a="atab" data-v="leads">Companies</button><button class="${S.agentTab === "capture" ? "on" : ""}" data-a="atab" data-v="capture">Capture a signal</button></div>
       <button class="btn" data-a="run" data-agent="${a.key}" ${S.status.running.includes(a.key) ? "disabled" : ""}>${S.status.running.includes(a.key) ? "Running…" : "Run monitoring"}</button></div></div>
-    ${noKey()}${S.agentTab === "leads" ? vLeadsTable(d, S.af, true) : vCapture(a, d)}`;
+    ${noKey()}${S.agentTab === "leads" ? vCompaniesTable(d, S.af, true) : vCapture(a, d)}`;
 }
 function vCapture(a, sigs) {
   return `<div class="grid2"><div class="card"><h2>Capture from LinkedIn</h2>
@@ -271,9 +282,9 @@ function vInbox(msgs, fresh) {
   const ms = msgs.filter((x) => S.inboxAgent === "all" || x.agent === S.inboxAgent);
   const list = S.inboxTab === "new" ? [] : ms.filter(INBOX[S.inboxTab][1]);
   return `<div class="head"><div><h1>Inbox</h1><small>AI-drafted messages from both agents. Nothing is sent from here: approve, copy, send on LinkedIn, then mark it as sent.</small></div>${agentSeg(S.inboxAgent, "inboxagent", true)}</div>
-    <div class="filters"><div class="seg"><button class="${S.inboxTab === "new" ? "on" : ""}" data-a="inboxtab" data-v="new">Qualified, no outreach yet</button>${Object.entries(INBOX).map(([k, [l, f]]) => `<button class="${S.inboxTab === k ? "on" : ""}" data-a="inboxtab" data-v="${k}">${l} ${ms.filter(f).length}</button>`).join("")}</div></div>
-    ${S.inboxTab === "new" ? `<div class="card">${fresh.rows.filter((r) => S.inboxAgent === "all" || r.agent === S.inboxAgent).map((r) => `<div class="row ${r.agent}" data-a="open" data-agent="${r.agent}" data-id="${r.opp_id}">${scoreDot(r.score)}<div class="body"><div class="sp"><div><span class="co">${esc(r.company)}</span> <span class="mute">${esc(r.name || "No person identified")}${r.position ? ", " + esc(r.position) : ""}</span></div>${r.linkedin_url ? `<a class="li" href="${esc(r.linkedin_url)}" target="_blank" rel="noopener">LinkedIn</a>` : '<span class="chip b-bad">LinkedIn missing</span>'}</div>
-        <div class="mute">${esc(short(r.why_lead, 200))}</div></div></div>`).join("") || '<div class="empty">No qualified leads waiting for outreach.</div>'}</div>`
+    <div class="filters"><div class="seg"><button class="${S.inboxTab === "new" ? "on" : ""}" data-a="inboxtab" data-v="new">Qualified companies, no outreach yet</button>${Object.entries(INBOX).map(([k, [l, f]]) => `<button class="${S.inboxTab === k ? "on" : ""}" data-a="inboxtab" data-v="${k}">${l} ${ms.filter(f).length}</button>`).join("")}</div></div>
+    ${S.inboxTab === "new" ? `<div class="card">${fresh.rows.filter((r) => S.inboxAgent === "all" || r.agent === S.inboxAgent).map((r) => `<div class="row ${r.agent}" data-a="openco" data-agent="${r.agent}" data-id="${r.company_id}">${scoreDot(r.score)}<div class="body"><div class="sp"><div><span class="co">${esc(r.name)}</span> <span class="mute">${esc(short(r.headline, 80))}</span></div>${r.linkedin_url ? `<a class="li" href="${esc(r.linkedin_url)}" target="_blank" rel="noopener">LinkedIn page</a>` : '<span class="chip b-bad">LinkedIn missing</span>'}</div>
+        <div class="mute">${esc(short(r.why, 200))}</div></div></div>`).join("") || '<div class="empty">No qualified companies waiting for outreach.</div>'}</div>`
       : list.map((m) => msgCard(m)).join("") || '<div class="card empty">Nothing in this queue.</div>'}`;
 }
 
@@ -325,7 +336,7 @@ function vDrawer(o, a) {
   o.agentKey = a.key;
   const rej = o.ai_verdict === "not_relevant", dec = o.decision || "new";
   const D = (v, l, cls = "") => `<button class="btn sm ${dec === v ? "pri" : cls}" data-a="decide" data-v="${v}" data-agent="${a.key}" data-opp="${o.id}" ${dec === v ? "disabled" : ""}>${l}</button>`;
-  return `<div class="sp"><div class="btns" style="flex-wrap:nowrap">${scoreDot(o.score)}<div><h1>${esc(o.company)}</h1><small><span class="dot ${a.key}"></span> ${AGN[a.key]} · ${esc(o.classification)} · ${esc(o.industry)}, ${esc(o.company_stage)}${safeUrl(o.company_url) ? ` · <a href="${esc(o.company_url)}" target="_blank" rel="noopener">website</a>` : ""}</small></div></div><button class="btn" data-a="close">Close</button></div>
+  return `${S.drawer.from ? `<button class="btn sm" style="margin-bottom:10px" data-a="openco" data-agent="${a.key}" data-id="${S.drawer.from}">← Back to ${esc(o.company)}</button>` : ""}<div class="sp"><div class="btns" style="flex-wrap:nowrap">${scoreDot(o.score)}<div><h1>${esc(o.company)}</h1><small><span class="dot ${a.key}"></span> ${AGN[a.key]} · ${esc(o.classification)} · ${esc(o.industry)}, ${esc(o.company_stage)}${safeUrl(o.company_url) ? ` · <a href="${esc(o.company_url)}" target="_blank" rel="noopener">website</a>` : ""}</small></div></div><button class="btn" data-a="close">Close</button></div>
     ${rej ? `<div class="banner bad" style="margin-top:12px"><b>Rejected by AI.</b> ${esc(o.rejection_reason || "")} You can still pursue it.</div>` : ""}
     ${o.conflict ? `<div class="banner bad" style="margin-top:12px">${esc(o.conflict)} ${o.conflict_ack ? "<b>You confirmed outreach from this agent.</b>" : `<button class="btn sm" data-a="ack">Approach as ${a.key === "lit" ? "Lit Collective" : "a career contact"}</button>`}</div>` : ""}
     <div class="card" style="margin-top:14px"><div class="sp"><b>Your decision</b><div class="btns">${D("pursue", "Pursue")}${D("dismissed", "Dismiss", "danger")}${dec !== "new" ? D("new", "Back to review") : ""}</div></div>
@@ -356,6 +367,31 @@ function vDrawer(o, a) {
     <div class="pre">${esc(o.signal ? o.signal.body : "")}</div>
     <h3>History</h3><div class="mute">${o.events.map((e) => `${when(e.at)}: ${esc(e.type.replace("_", " "))}${e.data && e.data.to ? " → " + esc(e.data.to) : ""}${e.data && e.data.reply ? " " + esc(e.data.reply) : ""}${e.type === "profile_lookup" ? ` (${e.data.found || 0} found)` : ""}`).join("<br>")}</div>`;
 }
+function vCoDrawer(c, k) {
+  const a = C(k), st = URLSTAT[c.url_status], ops = c.opportunities || [];
+  const cats = ops.map((o) => o.category), dec = cats.includes("pipeline") ? "pipeline" : cats.every((x) => x === "dismissed") ? "dismissed" : "";
+  const D = (v, l, cls = "") => `<button class="btn sm ${cls}" data-a="codecide" data-v="${v}" data-agent="${k}" data-co="${c.id}">${l}</button>`;
+  const people = c.contacts.filter((p) => p.name);
+  return `<div class="sp"><div><h1>${esc(c.name)}</h1><small><span class="dot ${k}"></span> ${AGN[k]}${c.industry ? " · " + esc(c.industry) : ""}${c.stage ? " · " + esc(c.stage) : ""}${c.location ? " · " + esc(c.location) : ""}</small></div><button class="btn" data-a="close">Close</button></div>
+    <div class="card" style="margin-top:14px"><div class="sp"><b>Your decision</b><div class="btns">${dec === "pipeline" ? '<span class="chip b-info">In pipeline</span>' : D("pursue", "Pursue", "pri")}${dec === "dismissed" ? D("new", "Restore") : D("dismissed", "Dismiss", "danger")}</div></div>
+      <p class="mute" style="margin-top:8px">Pursue puts what the agent found here on the pipeline board (items the AI rejected are skipped). Dismiss keeps the company in the history.</p></div>
+    <h3>Company</h3><div class="card">
+      <dl class="meta"><dt>Website</dt><dd>${safeUrl(c.website) ? `<a class="li web" href="${esc(c.website)}" target="_blank" rel="noopener">${esc(c.website.replace(/^https?:\/\//, ""))}</a>` : '<span class="chip b-bad">Missing</span>'}</dd>
+        <dt>LinkedIn page</dt><dd>${c.linkedin_url ? `<a class="li" href="${esc(c.linkedin_url)}" target="_blank" rel="noopener">${esc(c.linkedin_url.replace("https://www.", ""))}</a> <span class="chip ${st ? st[1] : ""}">${st ? st[0] : ""}</span>` : '<span class="chip b-bad">Missing</span>'}${c.url_evidence ? `<div class="mute small">${esc(c.url_evidence)}</div>` : ""}</dd>
+        <dt>Location</dt><dd>${esc(c.location || "—")}</dd><dt>About</dt><dd>${esc(c.description || "—")}${c.description && c.checked_at ? ' <span class="chip b-web">from web search</span>' : ""}</dd>
+        <dt>Last looked up</dt><dd>${c.checked_at ? when(c.checked_at) : "never"}</dd></dl>
+      <div class="btns" style="margin-top:10px">${S.status.claude ? `<button class="btn sm pri" data-a="colookup" data-agent="${k}" data-co="${c.id}">Find website and LinkedIn page</button>` : ""}<button class="btn sm" data-a="editco">${S.editCo ? "Cancel" : "Edit"}</button>
+        <a class="btn sm" href="https://www.linkedin.com/search/results/companies/?keywords=${encodeURIComponent(c.name)}" target="_blank" rel="noopener">Search LinkedIn yourself</a></div>
+      ${S.editCo ? `<div class="form" style="margin-top:10px"><input id="co-web" value="${esc(c.website || "")}" placeholder="Website" aria-label="Website"><input id="co-li" value="${esc(c.linkedin_url || "")}" placeholder="https://www.linkedin.com/company/…" aria-label="LinkedIn page">
+        <input id="co-loc" value="${esc(c.location || "")}" placeholder="Location" aria-label="Location"><input id="co-ind" value="${esc(c.industry || "")}" placeholder="Industry" aria-label="Industry"></div><button class="btn sm pri" style="margin-top:8px" data-a="saveco" data-agent="${k}" data-co="${c.id}">Save</button>` : ""}</div>
+    <h3>What the agent found here (${ops.length})</h3><div class="card">${ops.map((o) => { const r = o.role || {}; return `<div class="row" style="margin:0" data-a="open" data-agent="${k}" data-id="${o.id}" data-from="${c.id}">${scoreDot(o.score)}<div class="body">
+        <div class="sp"><b>${esc(r.title || o.headline)}</b><span>${catChip(o)}</span></div><div class="mute">${esc(short(o.ai_verdict === "not_relevant" ? o.rejection_reason : r.why_fit || o.summary, 220))}</div>
+        <small class="mute">${esc(o.source_name || "")}, ${day(o.created_at)}${o.category === "pipeline" ? " · " + esc(o.stage) : ""}</small></div></div>`; }).join("")}</div>
+    <h3>People</h3><div class="card">${people.map((p) => `<div class="fact"><b>${esc(p.name)}</b>${p.title ? ", " + esc(p.title) : ""} ${p.linkedin_url ? `<a class="li" href="${esc(p.linkedin_url)}" target="_blank" rel="noopener">profile</a>` : '<span class="chip b-bad">LinkedIn missing</span>'}<div class="mute small">${esc(p.why || "")}</div></div>`).join("") || '<span class="mute">Nobody identified yet. The agents work at company level; search for people when you decide to pursue this company.</span>'}
+      ${S.status.claude && ops.length ? `<div class="btns" style="margin-top:10px"><button class="btn sm" data-a="findpeople" data-agent="${k}" data-co="${c.id}">Find people at this company (web search)</button></div>` : ""}
+      <p class="mute small" style="margin-top:8px">To add a person or draft a message, open one of the items above.</p></div>
+    <h3>History</h3><div class="mute">${c.events.map((e) => `${when(e.at)}: ${esc(e.type.replace("_", " "))}${e.data && e.data.to ? " → " + esc(e.data.to) : ""}`).join("<br>") || "—"}</div>`;
+}
 function vSigDrawer(s, k) {
   const cat = { irrelevant: "Rejected by AI", dismissed: "Dismissed", error: "Analysis failed", new: "Pending analysis", analyzing: "Being analyzed" }[s.status] || s.status;
   return `<div class="sp"><div><h1>${esc(s.title || "Signal")}</h1><small><span class="dot ${k}"></span> ${AGN[k]} · ${esc(s.source_name)} · found ${day(s.created_at)}</small></div><button class="btn" data-a="close">Close</button></div>
@@ -372,7 +408,7 @@ function renderDrawer() {
   if (!S.drawer) { dr.hidden = true; return; }
   const keep = dr.querySelector(".panel")?.scrollTop || 0;
   const k = S.drawer.agent;
-  const html = S.drawer.kind === "signal" ? (S.sig ? vSigDrawer(S.sig, k) : "") : S.opp ? vDrawer(S.opp, C(k)) : "";
+  const html = S.drawer.kind === "signal" ? (S.sig ? vSigDrawer(S.sig, k) : "") : S.drawer.kind === "company" ? (S.co ? vCoDrawer(S.co, k) : "") : S.opp ? vDrawer(S.opp, C(k)) : "";
   dr.hidden = false; dr.className = k;
   dr.innerHTML = `<div class="panel" data-agent="${k}">${html || '<div class="loading">Loading…</div>'}</div>`;
   dr.querySelector(".panel").scrollTop = keep;
@@ -404,10 +440,10 @@ function vSettings(litSrc, carSrc, diag) {
         <div><label for="set-web_research">Web research during analysis</label>${sel("web_research", [["0", "Off, source text only"], ["1", "On, up to 3 searches per signal (billed)"]])}</div>
         <div><label for="set-analyze_per_run">Signals analyzed per run, per agent</label><input id="set-analyze_per_run" type="number" min="0" value="${esc(s.analyze_per_run)}"></div>
         <div><label for="set-daily_analysis_cap">Daily analysis cap, per agent</label><input id="set-daily_analysis_cap" type="number" min="0" value="${esc(s.daily_analysis_cap)}"></div></div></section>
-    <section class="card c6"><h2>LinkedIn profile lookup</h2><p class="mute">Finds profile URLs with Anthropic's web search on the public web. Only links that appear in the search results, under the person's name, are kept; nothing is guessed. Web search must be enabled for your organization in the Claude Console, and costs $10 per 1,000 searches plus tokens (up to 3 searches per lookup).</p>
-      <div class="form"><div><label for="set-profile_lookup">Automatic lookup after each run</label>${sel("profile_lookup", [["1", "On"], ["0", "Off, buttons only"]])}</div>
-        <div><label for="set-profile_lookup_min_score">Only for leads scoring at least</label><input id="set-profile_lookup_min_score" type="number" min="0" max="100" value="${esc(s.profile_lookup_min_score)}"></div>
-        <div><label for="set-profile_lookups_per_day">Automatic lookups per day, per agent</label><input id="set-profile_lookups_per_day" type="number" min="0" value="${esc(s.profile_lookups_per_day)}"></div></div></section>
+    <section class="card c6"><h2>Company lookup</h2><p class="mute">After each run the agents find each new company's website and LinkedIn company page with Anthropic's web search. Only links that appear in the search results for that company are kept; nothing is guessed. People are searched only when you ask, from a company. Web search must be enabled for your organization in the Claude Console and costs $10 per 1,000 searches plus tokens (up to 3 searches per lookup).</p>
+      <div class="form"><div><label for="set-company_lookup">Automatic lookup after each run</label>${sel("company_lookup", [["1", "On"], ["0", "Off, buttons only"]])}</div>
+        <div><label for="set-company_lookup_min_score">Only for companies scoring at least</label><input id="set-company_lookup_min_score" type="number" min="0" max="100" value="${esc(s.company_lookup_min_score)}"></div>
+        <div><label for="set-company_lookups_per_day">Automatic lookups per day, per agent</label><input id="set-company_lookups_per_day" type="number" min="0" value="${esc(s.company_lookups_per_day)}"></div></div></section>
     <section class="card c6"><h2>Monitoring</h2>
       <div class="form"><div><label for="set-scheduler_enabled">Automatic monitoring</label>${sel("scheduler_enabled", [["1", "On"], ["0", "Off"]])}</div>
         <div><label for="set-interval_hours">Every (hours)</label><input id="set-interval_hours" type="number" min="1" value="${esc(s.interval_hours)}"></div></div>
@@ -415,7 +451,7 @@ function vSettings(litSrc, carSrc, diag) {
       <dl class="meta" style="margin-top:14px"><dt>Database</dt><dd>${st.database === "postgres" ? "Cloud Postgres, one schema per agent" : "Local SQLite, one file per agent"}</dd><dt>Sign-in</dt><dd>${st.login ? "Password required" : "Off (local mode)"}</dd>
         <dt>Background runs</dt><dd>${st.cron ? "External scheduler token set" : "Runs only while the server is awake"}</dd><dt>LinkedIn sending</dt><dd>Manual only</dd></dl></section>
     <section class="card c6"><h2>Performance</h2><p class="mute">Measured on the server just now.</p>
-      <dl class="meta"><dt>Database round trip</dt><dd>${diag.db_ping_ms.join(" ms, ")} ms</dd><dt>Leads stored</dt><dd>${AGN.lit} ${diag.leads.lit}, ${AGN.career} ${diag.leads.career}</dd></dl>
+      <dl class="meta"><dt>Database round trip</dt><dd>${diag.db_ping_ms.join(" ms, ")} ms</dd><dt>Records stored</dt><dd>${AGN.lit} ${diag.leads.lit}, ${AGN.career} ${diag.leads.career}</dd></dl>
       ${diag.requests.length ? `<table><tr><th>Recent requests</th><th class="num">Avg time</th><th class="num">DB queries</th></tr>${diag.requests.slice(0, 8).map((r) => `<tr><td><small>${esc(r.route)}</small></td><td class="num">${r.avg_ms} ms</td><td class="num">${r.avg_queries}</td></tr>`).join("")}</table>` : ""}
       <p class="mute" style="margin-top:8px">On Render's free plan the first visit after 15 idle minutes waits about a minute while the server wakes up; that delay is outside the app.</p></section>
     ${scoring("lit")}${scoring("career")}${src("lit")}${src("career")}
@@ -431,9 +467,10 @@ function vSettings(litSrc, carSrc, diag) {
 const val = (id) => ($("#" + id) ? $("#" + id).value.trim() : "");
 const dpath = () => `/${S.drawer.agent}/opportunities/${S.drawer.id}`;
 const curF = () => (S.page === "agent" ? S.af : S.lf);
-const rowItem = (tr) => ({ agent: tr.dataset.agent, opp_id: tr.dataset.opp ? +tr.dataset.opp : null, signal_id: tr.dataset.sig ? +tr.dataset.sig : null });
+const rowItem = (tr) => ({ agent: tr.dataset.agent, company_id: tr.dataset.co ? +tr.dataset.co : null, opp_id: tr.dataset.co ? null : tr.dataset.opp ? +tr.dataset.opp : null, signal_id: tr.dataset.sig && !tr.dataset.co ? +tr.dataset.sig : null });
 const findMsg = (el) => { const k = el.dataset.agent, id = +el.dataset.id; const pool = el.closest("#drawer") ? S.opp.messages : (S.cache["/messages?agent=all"] || { d: [] }).d.filter((m) => m.agent === k); return pool.find((x) => x.id === id); };
-function openLead(agent, id) { S.drawer = { kind: "opp", agent, id: +id }; S.opp = null; S.editContact = null; renderDrawer(); refreshDrawer().catch((e) => toast(e.message, true)); }
+function openCompany(agent, id) { S.drawer = { kind: "company", agent, id: +id }; S.co = null; S.editCo = false; renderDrawer(); refreshDrawer().catch((e) => toast(e.message, true)); }
+function openLead(agent, id, from) { S.drawer = { kind: "opp", agent, id: +id, from: from ? +from : null }; S.opp = null; S.editContact = null; renderDrawer(); refreshDrawer().catch((e) => toast(e.message, true)); }
 function openSig(agent, id) { S.drawer = { kind: "signal", agent, id: +id }; S.sig = null; renderDrawer(); refreshDrawer().catch((e) => toast(e.message, true)); }
 const A = {
   page: (el) => { S.page = el.dataset.v; if (el.dataset.agent) S.agent = el.dataset.agent; if (el.dataset.v === "agent") S.agentTab = "leads"; S.sel.clear(); window.scrollTo(0, 0); show(); },
@@ -441,29 +478,30 @@ const A = {
   setagent: (el) => { S.agent = el.dataset.v; show(); },
   lfagent: (el) => { S.lf.agent = el.dataset.v; S.lf.page = 1; show(); },
   cat: (el) => { const f = curF(); f.category = el.dataset.v; f.page = 1; S.sel.clear(); show(); },
-  leadcat: (el) => { S.page = "leads"; S.lf.category = el.dataset.v; S.lf.page = 1; show(); },
+  leadcat: (el) => { S.page = "companies"; S.lf.category = el.dataset.v; S.lf.page = 1; show(); },
   pg: (el) => { const f = curF(); f.page += +el.dataset.v; S.sel.clear(); show(); window.scrollTo(0, 0); },
   inboxtab: (el) => { S.page = "inbox"; S.inboxTab = el.dataset.v; show(); },
   inboxagent: (el) => { S.inboxAgent = el.dataset.v; show(); },
-  open: (el) => openLead(el.dataset.agent, el.dataset.id),
+  open: (el) => openLead(el.dataset.agent, el.dataset.id, el.dataset.from),
+  openco: (el) => openCompany(el.dataset.agent, el.dataset.id),
   opensig: (el) => openSig(el.dataset.agent, el.dataset.id),
-  openrow: (el) => (el.dataset.opp ? openLead(el.dataset.agent, el.dataset.opp) : openSig(el.dataset.agent, el.dataset.sig)),
-  close: () => { S.drawer = null; S.opp = S.sig = null; renderDrawer(); },
+  openrow: (el) => (el.dataset.co ? openCompany(el.dataset.agent, el.dataset.co) : el.dataset.opp ? openLead(el.dataset.agent, el.dataset.opp) : openSig(el.dataset.agent, el.dataset.sig)),
+  close: () => { S.drawer = null; S.opp = S.sig = S.co = null; renderDrawer(); },
   sel: (el) => { const tr = el.closest("tr"); el.checked ? S.sel.set(el.dataset.key, rowItem(tr)) : S.sel.delete(el.dataset.key); show(); },
   selall: (el) => { document.querySelectorAll("tr[data-key]").forEach((tr) => (el.checked ? S.sel.set(tr.dataset.key, rowItem(tr)) : S.sel.delete(tr.dataset.key))); show(); },
   clearsel: () => { S.sel.clear(); show(); },
   bulk: (el) => busy(el, async () => {
     const items = [...S.sel.values()], act = el.dataset.v;
-    const r = await api("POST", "/leads/bulk", { action: act, items });
+    const r = await api("POST", "/companies/bulk", { action: act, items });
     S.sel.clear();
-    await after(act === "find_profiles" ? `Looking up ${r.count} lead(s) in the background` : `${r.updated} lead(s) updated`);
+    await after(act === "lookup" ? `Looking up ${r.count} compan${r.count === 1 ? "y" : "ies"} in the background` : `${r.updated} updated`);
   }),
   logout: () => api("POST", "/logout").then(() => showLogin()),
   run: (el) => busy(el, async () => { await api("POST", `/${el.dataset.agent}/run`); toast("Monitoring run started"); setTimeout(loadStatus, 1500); }),
   runall: (el) => busy(el, async () => { for (const k of AG) await api("POST", `/${k}/run`); toast("Monitoring run started for both agents"); setTimeout(loadStatus, 1500); }),
   capture: (el) => busy(el, async () => {
     const r = await api("POST", `/${S.agent}/signals`, { kind: val("c-kind"), url: val("c-url"), author: val("c-author"), author_title: val("c-atitle"), company: val("c-company"), body: val("c-body"), title: val("c-company") || val("c-author"), analyze: !!el.dataset.analyze });
-    if (r.result && r.result.opportunity_id) { openLead(S.agent, r.result.opportunity_id); toast(r.result.relevant ? "Analyzed: score " + r.result.score : "Rejected by AI, kept in All leads: " + (r.result.reason || "")); }
+    if (r.result && r.result.opportunity_id) { openLead(S.agent, r.result.opportunity_id); toast(r.result.relevant ? "Analyzed: score " + r.result.score : "Rejected by AI, kept in Companies: " + (r.result.reason || "")); }
     else toast("Captured");
     await after();
   }),
@@ -472,12 +510,26 @@ const A = {
     if (v === "analyze") {
       const r = await api("POST", `/${k}/signals/${id}/analyze`);
       if (r.opportunity_id) openLead(k, r.opportunity_id);
-      await after(r.relevant ? "Analyzed: score " + r.score : "Rejected by AI, kept in All leads");
-    } else { await api("POST", `/${k}/signals/${id}/${v}`); await after(v === "dismiss" ? "Dismissed; it stays in All leads" : "Back in the queue"); }
+      await after(r.relevant ? "Analyzed: score " + r.score : "Rejected by AI, kept in Companies");
+    } else { await api("POST", `/${k}/signals/${id}/${v}`); await after(v === "dismiss" ? "Dismissed; it stays in Companies" : "Back in the queue"); }
   }),
+  codecide: (el) => busy(el, async () => {
+    await api("POST", `/${el.dataset.agent}/companies/${el.dataset.co}/decision`, { decision: el.dataset.v });
+    await after({ pursue: "Pursuing: it is on the pipeline board", dismissed: "Dismissed; it stays in Companies", new: "Back to review" }[el.dataset.v]);
+  }),
+  colookup: (el) => busy(el, async () => {
+    const r = await api("POST", `/${el.dataset.agent}/companies/${el.dataset.co}/lookup`);
+    await after(r.lookup.linkedin ? "LinkedIn company page found" : r.lookup.website ? "Website found; no LinkedIn page in the search results" : "Nothing reliable found in the search results; marked as missing");
+  }),
+  findpeople: (el) => busy(el, async () => {
+    const r = await api("POST", `/${el.dataset.agent}/companies/${el.dataset.co}/find_people`);
+    await after(r.lookup.found ? `Found ${r.lookup.found} person(s) with a LinkedIn profile` : "No one found with a verifiable LinkedIn profile");
+  }),
+  editco: () => { S.editCo = !S.editCo; renderDrawer(); },
+  saveco: (el) => busy(el, async () => { await api("PATCH", `/${el.dataset.agent}/companies/${el.dataset.co}`, { website: val("co-web"), linkedin_url: val("co-li"), location: val("co-loc"), industry: val("co-ind") }); S.editCo = false; await after("Saved"); }),
   decide: (el) => busy(el, async () => {
     await api("POST", `/${el.dataset.agent}/opportunities/${el.dataset.opp}/decision`, { decision: el.dataset.v });
-    await after({ pursue: "Marked to pursue; it is on the pipeline board", dismissed: "Dismissed; it stays in All leads", new: "Back to review" }[el.dataset.v]);
+    await after({ pursue: "Marked to pursue; it is on the pipeline board", dismissed: "Dismissed; it stays in Companies", new: "Back to review" }[el.dataset.v]);
   }),
   lookup: (el) => busy(el, async () => {
     const r = await api("POST", `/${el.dataset.agent}/opportunities/${el.dataset.opp}/find_profiles`, el.dataset.contact ? { contact_id: +el.dataset.contact } : {});
@@ -499,8 +551,8 @@ const A = {
   usealt: (el) => { const m = findMsg(el), ta = $(`#mt-${el.dataset.agent}-${m.id}`); ta.value = m.alternative; ta.dispatchEvent(new Event("input", { bubbles: true })); },
   copy: (el) => navigator.clipboard.writeText($(`#mt-${el.dataset.agent}-${el.dataset.id}`).value).then(() => toast("Copied"), () => toast("Copy failed. Select the text manually.", true)),
   copyfu: (el) => navigator.clipboard.writeText(findMsg(el).follow_up).then(() => toast("Follow-up copied"), () => toast("Copy failed", true)),
-  dismissall: (el) => confirm("Dismiss every signal waiting for this agent? They stay visible under Dismissed.") && busy(el, async () => { await api("POST", `/${S.agent}/signals/dismiss_all`); await after(); }),
-  savesettings: (el) => busy(el, async () => { const b = {}; ["model", "web_research", "analyze_per_run", "daily_analysis_cap", "scheduler_enabled", "interval_hours", "profile_lookup", "profile_lookup_min_score", "profile_lookups_per_day"].forEach((k) => (b[k] = val("set-" + k))); await api("POST", "/settings", b); await after("Settings saved"); }),
+  dismissall: (el) => confirm("Dismiss every signal waiting for this agent? They stay visible under Dismissed in Companies.") && busy(el, async () => { await api("POST", `/${S.agent}/signals/dismiss_all`); await after(); }),
+  savesettings: (el) => busy(el, async () => { const b = {}; ["model", "web_research", "analyze_per_run", "daily_analysis_cap", "scheduler_enabled", "interval_hours", "company_lookup", "company_lookup_min_score", "company_lookups_per_day"].forEach((k) => (b[k] = val("set-" + k))); await api("POST", "/settings", b); await after("Settings saved"); }),
   savescoring: (el) => busy(el, async () => { const k = el.dataset.agent, weights = {}; C(k).criteria.forEach((c) => (weights[c.key] = +val(`w-${k}-${c.key}`))); await api("POST", `/${k}/scoring`, { weights, guidance: val("g-" + k) }); S.cfg = await api("GET", "/config"); await after("Scoring saved"); }),
   resetw: (el) => { const k = el.dataset.agent; C(k).default_criteria.forEach((c) => ($(`#w-${k}-${c.key}`).value = c.max)); $("#wt-" + k).textContent = 100; },
   srctoggle: (el) => busy(el, async () => { await api("PATCH", `/${el.dataset.agent}/sources/${el.dataset.id}`, { enabled: +el.dataset.v }); await after(); }),
